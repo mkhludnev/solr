@@ -35,7 +35,6 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.search.join.JoinUtil;
 import org.apache.lucene.search.join.ScoreMode;
@@ -76,7 +75,7 @@ public class AuxIndexJoinBenchmark {
   // the parent filter matches one of COLOR_CARDINALITY colors, passing ~1/30 of the joined parents
   private static final int COLOR_CARDINALITY = 30;
 
-  private static final int NUM_PARENTS = 100_000;
+  private static final int NUM_PARENTS = 1000_000;
   private static final int CHILDREN_PER_PARENT = 10;
   // every HOT_STRIDE'th parent is "hot" and all its children carry the hot tag: the child filter
   // TermQuery(tag:hot) matches NUM_PARENTS / HOT_STRIDE * CHILDREN_PER_PARENT ~ 10K children
@@ -94,7 +93,7 @@ public class AuxIndexJoinBenchmark {
   private long random = System.nanoTime(); // forbiddenApi pushed Random() usage
 
   private interface SearchTask {
-    TopDocs run() throws IOException;
+    int run() throws IOException;
   }
 
   public static void main(String[] args) throws Exception {
@@ -121,26 +120,35 @@ public class AuxIndexJoinBenchmark {
           updateIndices(parentsDir, childrenDir, numParents);
         }
       }
-      System.out.println("start warming");
-      try (IndexReader parentsReader = DirectoryReader.open(parentsDir);
-          IndexReader childrenReader = DirectoryReader.open(childrenDir)) {
-        IndexSearcher childrenSearcher = new ParallelIndexSearcher(childrenReader, executor);
-        childrenSearcher.setQueryCache(null);
-        IndexSearcher parentsSearcher = new ParallelIndexSearcher(parentsReader, executor);
-        parentsSearcher.setQueryCache(null);
+      // noWarming(parentsDir, childrenDir, executor, joinIndex);
+    }
+  }
 
-        Query childFilter = new TermQuery(new Term(TAG, HOT));
-        Query parentFilter = new TermQuery(new Term(COLOR, color(0)));
+  private static void noWarming(
+      Directory parentsDir,
+      Directory childrenDir,
+      ExecutorService executor,
+      AuxIndexManager joinIndex)
+      throws IOException {
+    System.out.println("start warming");
+    try (IndexReader parentsReader = DirectoryReader.open(parentsDir);
+        IndexReader childrenReader = DirectoryReader.open(childrenDir)) {
+      IndexSearcher childrenSearcher = new ParallelIndexSearcher(childrenReader, executor);
+      childrenSearcher.setQueryCache(null);
+      IndexSearcher parentsSearcher = new ParallelIndexSearcher(parentsReader, executor);
+      parentsSearcher.setQueryCache(null);
 
-        for (int i = 0; i < 10000; i++) {
-          exactSearch(
-              parentsSearcher,
-              filterParents(
-                  aiJoinChildrenToParents(joinIndex, childFilter, childrenSearcher, executor),
-                  parentFilter));
-          if (i % 100 == 0 && i > 0) {
-            System.out.println(i);
-          }
+      Query childFilter = new TermQuery(new Term(TAG, HOT));
+      Query parentFilter = new TermQuery(new Term(COLOR, color(0)));
+
+      for (int i = 0; i < 10000; i++) {
+        exactSearch(
+            parentsSearcher,
+            filterParents(
+                aiJoinChildrenToParents(joinIndex, childFilter, childrenSearcher, executor),
+                parentFilter));
+        if (i % 100 == 0 && i > 0) {
+          System.out.println(i);
         }
       }
     }
@@ -218,6 +226,19 @@ public class AuxIndexJoinBenchmark {
                   filterParents(
                       aiJoinChildrenToParents(joinIndex, childFilter, childrenSearcher, executor),
                       parentFilter)));
+      bench(
+          "JoinUtil earlyTermination + parent filter",
+          () ->
+              shortcutSearch(
+                  parentsSearcher, filterParents(joinChildrenToParents(childFilter, childrenSearcher),
+                      parentFilter)));
+      bench(
+          "AIJoin earlyTermination + parent filter",
+          () ->
+              shortcutSearch(
+                  parentsSearcher,
+                  filterParents(aiJoinChildrenToParents(joinIndex, childFilter, childrenSearcher, executor),
+                      parentFilter)));
     }
   }
 
@@ -255,8 +276,13 @@ public class AuxIndexJoinBenchmark {
    * 1000 hits: with that default, JoinUtil and AIJoin visit docs in different orders and cost
    * estimates and stop at different points, making their reported hit counts incomparable.
    */
-  private static TopDocs exactSearch(IndexSearcher searcher, Query query) throws IOException {
-    return searcher.search(query, new TopScoreDocCollectorManager(10, null, Integer.MAX_VALUE));
+  private static int exactSearch(IndexSearcher searcher, Query query) throws IOException {
+    return searcher.count(query);
+  }
+
+  private static int shortcutSearch(IndexSearcher searcher, Query query) throws IOException {
+    TopScoreDocCollectorManager collector = new TopScoreDocCollectorManager(1, null, 1);
+    return (int) (searcher.search(query, collector).totalHits.value());
   }
 
   private static void bench(String name, SearchTask task) throws IOException {
@@ -266,12 +292,11 @@ public class AuxIndexJoinBenchmark {
     long hits = -1;
     for (int pass = 0; pass < PASSES; pass++) {
       long start = System.nanoTime();
-      TopDocs topDocs = task.run();
+      hits = task.run();
       long elapsed = System.nanoTime() - start;
       minNs = Math.min(minNs, elapsed);
       maxNs = Math.max(maxNs, elapsed);
       totalNs += elapsed;
-      hits = topDocs.totalHits.value();
     }
     System.out.printf(
         Locale.ROOT,
